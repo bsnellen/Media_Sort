@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find media files and store approved photo metadata beside this script."""
+"""Find media files and store approved media metadata beside this script."""
 
 import argparse
 import hashlib
@@ -53,6 +53,7 @@ class PhotoDetails:
     date_taken: Optional[str] = None
     latitude: Optional[float] = None
     longitude: Optional[float] = None
+    kind: str = "photo"
 
 
 @dataclass
@@ -382,12 +383,15 @@ def file_md5(path: Path) -> str:
     return digest.hexdigest()
 
 
-def read_photo_details(path: Path) -> PhotoDetails:
-    """Read a photo's absolute path, EXIF fields, and MD5 digest."""
+def read_media_details(path: Path, kind: MediaKind) -> PhotoDetails:
+    """Read a media file's absolute path, kind, EXIF fields, and MD5 digest."""
     exact_path = Path(path).expanduser().resolve()
-    try:
-        exif = read_exif(exact_path)
-    except ExifError:
+    if kind is MediaKind.PHOTO:
+        try:
+            exif = read_exif(exact_path)
+        except ExifError:
+            exif = ExifData()
+    else:
         exif = ExifData()
     return PhotoDetails(
         path=exact_path,
@@ -395,7 +399,13 @@ def read_photo_details(path: Path) -> PhotoDetails:
         date_taken=exif.date_taken,
         latitude=exif.latitude,
         longitude=exif.longitude,
+        kind=kind.value,
     )
+
+
+def read_photo_details(path: Path) -> PhotoDetails:
+    """Read a photo's absolute path, EXIF fields, and MD5 digest."""
+    return read_media_details(path, MediaKind.PHOTO)
 
 
 def open_database(path: Path) -> sqlite3.Connection:
@@ -406,6 +416,7 @@ def open_database(path: Path) -> sqlite3.Connection:
             CREATE TABLE IF NOT EXISTS photo_metadata (
                 path TEXT PRIMARY KEY,
                 folder TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'photo',
                 date_taken TEXT,
                 latitude REAL,
                 longitude REAL,
@@ -413,6 +424,14 @@ def open_database(path: Path) -> sqlite3.Connection:
             )
             """
         )
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(photo_metadata)")
+        }
+        if "kind" not in columns:
+            connection.execute(
+                "ALTER TABLE photo_metadata "
+                "ADD COLUMN kind TEXT NOT NULL DEFAULT 'photo'"
+            )
         connection.commit()
     except Exception:
         connection.close()
@@ -423,7 +442,7 @@ def open_database(path: Path) -> sqlite3.Connection:
 def store_details(connection: sqlite3.Connection, details: Iterable[PhotoDetails]) -> int:
     rows = [
         (
-            str(item.path), str(item.path.parent), item.date_taken,
+            str(item.path), str(item.path.parent), item.kind, item.date_taken,
             item.latitude, item.longitude, item.md5,
         )
         for item in details
@@ -432,10 +451,11 @@ def store_details(connection: sqlite3.Connection, details: Iterable[PhotoDetails
         connection.executemany(
             """
             INSERT INTO photo_metadata
-                (path, folder, date_taken, latitude, longitude, md5)
-            VALUES (?, ?, ?, ?, ?, ?)
+                (path, folder, kind, date_taken, latitude, longitude, md5)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET
                 folder = excluded.folder,
+                kind = excluded.kind,
                 date_taken = excluded.date_taken,
                 latitude = excluded.latitude,
                 longitude = excluded.longitude,
@@ -450,11 +470,12 @@ def import_photo_metadata(
     files: Iterable[MediaFile],
     confirm: Callable[[Path], bool],
     database_path: Path,
+    include_videos: bool = False,
 ) -> ImportResult:
-    """Import photos only from folders approved by confirm."""
+    """Import approved photos, or all media when include_videos is true."""
     folders: Dict[Path, List[MediaFile]] = {}
     for media_file in files:
-        if media_file.kind is MediaKind.PHOTO:
+        if include_videos or media_file.kind is MediaKind.PHOTO:
             folder = media_file.path.parent.resolve()
             folders.setdefault(folder, []).append(media_file)
 
@@ -462,14 +483,14 @@ def import_photo_metadata(
     connection = None
     try:
         for folder in sorted(folders, key=str):
-            if not confirm(folder):
+            if not include_videos and not confirm(folder):
                 result.skipped_folders += 1
                 continue
             result.approved_folders += 1
             details = []
             for media_file in sorted(folders[folder], key=lambda item: str(item.path)):
                 try:
-                    details.append(read_photo_details(media_file.path))
+                    details.append(read_media_details(media_file.path, media_file.kind))
                 except (OSError, ValueError) as exc:
                     result.errors.append(f"{media_file.path}: {exc}")
             if details:
@@ -484,7 +505,7 @@ def import_photo_metadata(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Find media files and store photo metadata in media_metadata.db beside this script."
+        description="Find media files and store media metadata in media_metadata.db beside this script."
     )
     parser.add_argument(
         "root", type=Path, nargs="?", default=SCRIPT_DIR,
@@ -500,8 +521,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only list files; do not prompt or create the database.",
     )
     confirmation = parser.add_mutually_exclusive_group()
-    confirmation.add_argument("--yes", action="store_true", help="Approve every folder.")
-    confirmation.add_argument("--no", action="store_true", help="Decline every folder.")
+    confirmation.add_argument(
+        "--all", "--all-media", dest="all_media", action="store_true",
+        help="Add all scanned video and photo files without folder prompts.",
+    )
+    confirmation.add_argument("--yes", action="store_true", help="Approve every photo folder.")
+    confirmation.add_argument("--no", action="store_true", help="Decline every photo folder.")
     return parser
 
 
@@ -517,8 +542,8 @@ def confirm_folder(folder: Path) -> bool:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.list_only and (args.yes or args.no):
-        parser.error("--yes and --no cannot be used with --list-only")
+    if args.list_only and (args.yes or args.no or args.all_media):
+        parser.error("--yes, --no, and --all cannot be used with --list-only")
     root = args.root.expanduser()
     if not root.is_dir():
         print(f"error: not a directory: {root}", file=sys.stderr)
@@ -532,21 +557,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     files.sort(key=lambda item: str(item.path))
 
     if not args.list_only:
-        if args.yes:
+        if args.all_media:
+            confirm = lambda folder: True
+        elif args.yes:
             confirm = lambda folder: True
         elif args.no:
             confirm = lambda folder: False
         else:
             confirm = confirm_folder
         try:
-            result = import_photo_metadata(files, confirm, DATABASE_PATH)
+            result = import_photo_metadata(
+                files, confirm, DATABASE_PATH, include_videos=args.all_media
+            )
         except (OSError, sqlite3.Error) as exc:
             print(f"error: could not update metadata database: {exc}", file=sys.stderr)
             return 1
         for error in result.errors:
             print(f"warning: {error}", file=sys.stderr)
         print(
-            f"Metadata: {result.imported} photo(s) stored; "
+            f"Metadata: {result.imported} file(s) stored; "
             f"{result.skipped_folders} folder(s) skipped; database: {DATABASE_PATH}",
             file=sys.stderr,
         )
